@@ -112,13 +112,35 @@ LINKWARDEN_API_TOKEN=your-token \
 npm run dev
 ```
 
+## Linkwarden API notes
+
+The write endpoints are stricter than they look, and zod silently strips unknown
+keys instead of erroring — which is what made earlier versions save links into
+the wrong collection:
+
+- `POST /links` takes `collection: { id }` **as an object**; a top-level
+  `collectionId` is ignored (no error), so the link lands in the default collection.
+- `PUT /links/:id` is a full replace: `id`, `collection: { id, ownerId }` and
+  `tags: []` are all required, even for a rename. The controller rewrites
+  name/description from the body (omitted fields are blanked) and rejects a body
+  whose `url` differs from the stored one unless it is a valid replacement.
+  This server therefore reads the link first and merges before writing.
+- `PUT /collections/:id` requires `id`, `name` and `members[]`; memberships are
+  deleted and recreated from the payload, so always echo the current members back.
+- `POST /collections` ignores `isPublic` — set it with a follow-up update.
+- `GET /tags` is cursor-paginated (50 per page, `{ data: { tags, nextCursor } }`).
+  Tag matching is exact and case-sensitive, so names are resolved through the
+  `?search=` filter before writing; otherwise near-duplicate tags get created.
+
 ## Testing
 
 `npm test` runs a live smoke test: it spawns the built server over stdio, performs
 the MCP handshake, asserts the 12-tool surface and that every tool exposes an
-object `inputSchema`, then exercises the read-only tools (`list_collections`,
-`list_tags`, `list_links`, `get_link`) against a real Linkwarden instance. It also
-checks that enum validation rejects bad input.
+object `inputSchema`, then exercises both read and write paths against a real
+Linkwarden instance — `list_collections`, `list_tags` (including cursor
+pagination), `list_links`, `get_link`, plus a self-cleaning fixture that creates
+a collection and a link, moves/renames/re-tags/pins the link, renames the
+collection and deletes both. Enum validation is checked too.
 
 ```bash
 npm run build

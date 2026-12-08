@@ -3,12 +3,54 @@ import { z } from "zod";
 import {
   createCollection,
   deleteCollection,
+  getCollection,
   handleApiError,
   listCollections,
   updateCollection,
 } from "../services/client.js";
-import type { LinkwardenCollection } from "../types.js";
+import type {
+  LinkwardenCollection,
+  LinkwardenCollectionMember,
+  UpdateCollectionPayload,
+} from "../types.js";
 import { ResponseFormat } from "../types.js";
+
+// --- Helpers ---
+
+// UpdateCollectionSchema requires `members`, and the controller deletes every
+// membership row then recreates from the payload — so a member list that is
+// omitted or empty silently strips collaborators. Always echo back the
+// collection's current members.
+function toMemberPayload(
+  members: LinkwardenCollectionMember[] | undefined
+): { userId: number; canCreate: boolean; canUpdate: boolean; canDelete: boolean }[] {
+  return (members ?? []).map((m) => ({
+    userId: m.userId,
+    canCreate: !!m.canCreate,
+    canUpdate: !!m.canUpdate,
+    canDelete: !!m.canDelete,
+  }));
+}
+
+function buildCollectionUpdatePayload(
+  current: LinkwardenCollection,
+  changes: { name?: string; description?: string; color?: string; isPublic?: boolean; parentId?: number | "root" }
+): UpdateCollectionPayload {
+  const payload: UpdateCollectionPayload = {
+    id: current.id,
+    name: changes.name ?? current.name,
+    icon: current.icon ?? null,
+    iconWeight: current.iconWeight ?? null,
+    members: toMemberPayload(current.members),
+  };
+  if (changes.description !== undefined) payload.description = changes.description;
+  else if (current.description) payload.description = current.description;
+  if (changes.color !== undefined) payload.color = changes.color;
+  else if (current.color) payload.color = current.color;
+  if (changes.isPublic !== undefined) payload.isPublic = changes.isPublic;
+  if (changes.parentId !== undefined) payload.parentId = changes.parentId;
+  return payload;
+}
 
 // --- Formatters ---
 
@@ -132,13 +174,23 @@ Returns the created collection object.`,
     },
     async (params) => {
       try {
-        const col = await createCollection({
+        // PostCollectionSchema does not accept isPublic — create first, then
+        // flip visibility with a full update if it was requested.
+        let col = await createCollection({
           name: params.name,
           description: params.description,
           color: params.color,
           parentId: params.parent_id,
-          isPublic: params.is_public,
         });
+
+        if (params.is_public !== undefined) {
+          const fresh = await getCollection(col.id);
+          col = await updateCollection(
+            col.id,
+            buildCollectionUpdatePayload(fresh, { isPublic: params.is_public })
+          );
+        }
+
         return {
           content: [{
             type: "text",
@@ -172,7 +224,7 @@ Returns the updated collection.`,
         name: z.string().optional().describe("New name"),
         description: z.string().optional().describe("New description"),
         color: z.string().optional().describe("New hex color code"),
-        parent_id: z.number().int().optional().describe("New parent collection ID"),
+        parent_id: z.union([z.number().int(), z.literal("root")]).optional().describe("New parent collection ID, or \"root\" to make it top-level"),
         is_public: z.boolean().optional().describe("Change public visibility"),
       }),
       annotations: {
@@ -184,12 +236,14 @@ Returns the updated collection.`,
     },
     async (params) => {
       try {
-        const payload: Parameters<typeof updateCollection>[1] = {};
-        if (params.name !== undefined) payload.name = params.name;
-        if (params.description !== undefined) payload.description = params.description;
-        if (params.color !== undefined) payload.color = params.color;
-        if (params.parent_id !== undefined) payload.parentId = params.parent_id;
-        if (params.is_public !== undefined) payload.isPublic = params.is_public;
+        const current = await getCollection(params.id);
+        const payload = buildCollectionUpdatePayload(current, {
+          name: params.name,
+          description: params.description,
+          color: params.color,
+          isPublic: params.is_public,
+          parentId: params.parent_id,
+        });
 
         const col = await updateCollection(params.id, payload);
         return {

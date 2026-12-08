@@ -5,6 +5,7 @@ import type {
   LinkwardenCollection,
   LinkwardenLink,
   LinkwardenTag,
+  LinkwardenUser,
   LinksQueryParams,
   PaginatedLinks,
   UpdateCollectionPayload,
@@ -48,21 +49,26 @@ export function handleApiError(error: unknown): string {
   if (error instanceof AxiosError) {
     if (error.response) {
       const status = error.response.status;
-      const detail =
-        typeof error.response.data === "object" &&
-        error.response.data !== null &&
-        "error" in error.response.data
-          ? ` — ${String(error.response.data.error)}`
-          : "";
+      // Linkwarden returns { response: "<message>" } for errors and
+      // { error: "<message>" } for some middleware failures — surface both,
+      // otherwise every 400 collapses into an unhelpful generic message.
+      const body = error.response.data as Record<string, unknown> | null;
+      const raw =
+        body && typeof body === "object"
+          ? body.response ?? body.error ?? body.message
+          : undefined;
+      const detail = typeof raw === "string" && raw.length > 0 ? ` — ${raw}` : "";
       switch (status) {
         case 400:
-          return `Error: Bad request${detail}. Check your input parameters.`;
+          return `Error: Bad request${detail}.`;
         case 401:
-          return "Error: Unauthorized. Check that LINKWARDEN_API_TOKEN is valid.";
+          return `Error: Unauthorized${detail}. Check that LINKWARDEN_API_TOKEN is valid and that the target collection belongs to the token's user.`;
         case 403:
-          return "Error: Forbidden. You don't have permission to perform this action.";
+          return `Error: Forbidden${detail}.`;
         case 404:
-          return `Error: Resource not found. Check the ID is correct.`;
+          return `Error: Resource not found${detail}. Check the ID is correct.`;
+        case 409:
+          return `Error: Conflict${detail}.`;
         case 429:
           return "Error: Rate limit exceeded. Please wait before making more requests.";
         default:
@@ -121,6 +127,57 @@ export async function deleteLink(id: number): Promise<void> {
   await c.delete(`/links/${id}`);
 }
 
+// --- Current user ---
+
+// GET /api/v1/users/me — needed for pinnedBy semantics (connect/disconnect use
+// the acting user's id) and for diagnostics.
+export async function getMe(): Promise<LinkwardenUser & { id: number }> {
+  const c = getClient();
+  const res = await c.get<{ response: LinkwardenUser }>("/users/me");
+  return res.data.response;
+}
+
+// --- Tag name canonicalisation ---
+
+// Linkwarden matches tags by exact (name, ownerId). Users and models tend to
+// re-case names ("AI Research" vs "Ai Research"), which silently creates
+// duplicate tags. Look each requested name up with the server-side `search`
+// filter (cheap — one page per name instead of walking 1300+ tags) and return
+// the canonical spelling + id when an exact case-insensitive match exists.
+// Unknown names pass through unchanged: POST /links and PUT /links/:id both
+// use connectOrCreate, so a name-only tag is created on the fly.
+export async function resolveTagNames(
+  names: string[]
+): Promise<{ id?: number; name: string }[]> {
+  const trimmed: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of names) {
+    const name = raw.trim();
+    const key = name.toLowerCase();
+    if (name.length === 0 || seen.has(key)) continue;
+    seen.add(key);
+    trimmed.push(name);
+  }
+  if (trimmed.length === 0) return [];
+
+  const out: { id?: number; name: string }[] = [];
+  for (const name of trimmed) {
+    try {
+      const candidates = await listTags({ search: name });
+      const exact =
+        candidates.find((t) => t.name.toLowerCase() === name.toLowerCase()) ??
+        candidates.find((t) => t.name.toLowerCase().trim() === name.toLowerCase());
+      out.push(exact ? { id: exact.id, name: exact.name } : { name });
+    } catch {
+      // Tag lookup is best-effort: fall back to the raw name; connectOrCreate
+      // still creates or links it correctly.
+      out.push({ name });
+    }
+  }
+
+  return out;
+}
+
 // --- Collections ---
 
 export async function listCollections(): Promise<LinkwardenCollection[]> {
@@ -155,18 +212,28 @@ export async function deleteCollection(id: number): Promise<void> {
 // --- Tags ---
 
 // Linkwarden is inconsistent here: /collections and /links return
-// { response: [...] } while /tags returns { data: { tags: [...] } }.
-// Normalise both so a backend shape change can never produce an empty or
+// { response: [...] } while /tags returns { data: { tags: [...], nextCursor } }.
+// Normalise every shape so a backend change can never produce an empty or
 // undefined tool result (which the MCP client rejects as invalid).
-function unwrapTagArray(body: unknown): LinkwardenTag[] {
+interface TagPage {
+  tags: LinkwardenTag[];
+  nextCursor: number | null;
+}
+
+function unwrapTagPage(body: unknown): TagPage {
   const b = body as Record<string, any> | null | undefined;
-  const candidates = [b?.response, b?.data?.tags, b?.data, b?.tags];
-  for (const c of candidates) {
-    if (Array.isArray(c)) return c as LinkwardenTag[];
+  const raw =
+    b?.data?.tags ?? b?.response ?? b?.tags ?? b?.data;
+  const tags = Array.isArray(raw) ? (raw as LinkwardenTag[]) : null;
+  if (!tags) {
+    throw new Error(
+      `Unexpected /tags response shape (keys: ${b && typeof b === "object" ? Object.keys(b).join(",") : typeof b})`
+    );
   }
-  throw new Error(
-    `Unexpected /tags response shape (keys: ${b && typeof b === "object" ? Object.keys(b).join(",") : typeof b})`
-  );
+  const nextCursorRaw = b?.data?.nextCursor ?? b?.nextCursor ?? null;
+  const nextCursor =
+    typeof nextCursorRaw === "number" ? nextCursorRaw : null;
+  return { tags, nextCursor };
 }
 
 function unwrapTag(body: unknown): LinkwardenTag {
@@ -180,10 +247,48 @@ function unwrapTag(body: unknown): LinkwardenTag {
   );
 }
 
-export async function listTags(): Promise<LinkwardenTag[]> {
+// GET /tags is cursor-paginated at PAGINATION_TAKE_COUNT (50 by default) and
+// returns { data: { tags, nextCursor } }. Reading only the first page silently
+// hides every older tag — which made tag lookups miss existing tags and
+// re-create them as case-variant duplicates. Walk every page.
+export async function listTags(
+  opts: { search?: string; cursor?: number } = {}
+): Promise<LinkwardenTag[]> {
   const c = getClient();
-  const res = await c.get("/tags");
-  return unwrapTagArray(res.data);
+  const all: LinkwardenTag[] = [];
+  let cursor = opts.cursor;
+  const seen = new Set<number>();
+
+  for (let page = 0; page < 500; page++) {
+    const params: Record<string, unknown> = {};
+    if (cursor !== undefined) params.cursor = cursor;
+    if (opts.search) params.search = opts.search;
+
+    const res = await c.get("/tags", { params });
+    const { tags, nextCursor } = unwrapTagPage(res.data);
+    for (const t of tags) {
+      if (!seen.has(t.id)) {
+        seen.add(t.id);
+        all.push(t);
+      }
+    }
+    if (!nextCursor || tags.length === 0 || nextCursor === cursor) break;
+    cursor = nextCursor;
+  }
+
+  return all;
+}
+
+// Single page, for callers that want the server's own page boundaries.
+export async function listTagsPage(
+  opts: { search?: string; cursor?: number } = {}
+): Promise<{ tags: LinkwardenTag[]; nextCursor: number | null }> {
+  const c = getClient();
+  const params: Record<string, unknown> = {};
+  if (opts.cursor !== undefined) params.cursor = opts.cursor;
+  if (opts.search) params.search = opts.search;
+  const res = await c.get("/tags", { params });
+  return unwrapTagPage(res.data);
 }
 
 export async function updateTag(id: number, payload: UpdateTagPayload): Promise<LinkwardenTag> {

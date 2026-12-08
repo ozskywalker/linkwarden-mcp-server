@@ -31,6 +31,7 @@ export interface LinkwardenCollection {
   parent?: LinkwardenCollection;
   isPublic: boolean;
   ownerId: number;
+  members?: LinkwardenCollectionMember[];
   createdAt: string;
   updatedAt: string;
 }
@@ -77,39 +78,69 @@ export interface PaginatedLinks {
   response: LinkwardenLink[];
 }
 
+// Shape accepted by POST /api/v1/links (PostLinkSchema in Linkwarden).
+// NOTE: the collection must be an OBJECT — a top-level `collectionId` is not in
+// the schema and is silently stripped by zod, which is why links used to land
+// in the default collection no matter what was requested.
 export interface CreateLinkPayload {
-  url: string;
-  name?: string;
-  description?: string;
-  collectionId?: number;
-  tags?: { name: string }[];
-}
-
-export interface UpdateLinkPayload {
+  type?: "url" | "pdf" | "image";
   url?: string;
   name?: string;
   description?: string;
-  collectionId?: number;
+  collection?: { id?: number; name?: string };
   tags?: { id?: number; name: string }[];
-  pinnedBy?: { id: number }[];
 }
 
+// Shape required by PUT /api/v1/links/:id (UpdateLinkSchema in Linkwarden).
+// `id`, `collection` and `tags` are REQUIRED (not partial): the controller
+// rewrites name/description from the payload, so omitted fields are blanked
+// and an omitted url fails the "Invalid URL" check. Always send a full object.
+export interface UpdateLinkPayload {
+  id: number;
+  name?: string | null;
+  url?: string | null;
+  description?: string | null;
+  icon?: string | null;
+  iconWeight?: string | null;
+  color?: string | null;
+  collection: { id: number; ownerId: number };
+  tags: { id?: number; name: string }[];
+  pinnedBy?: { id?: number }[];
+}
+
+export interface LinkwardenCollectionMember {
+  id?: number;
+  userId: number;
+  canCreate: boolean;
+  canUpdate: boolean;
+  canDelete: boolean;
+}
+
+// Shape accepted by POST /api/v1/collections (PostCollectionSchema).
+// isPublic is NOT accepted here — set it with a follow-up update.
 export interface CreateCollectionPayload {
   name: string;
   description?: string;
   color?: string;
   icon?: string;
+  iconWeight?: string;
   parentId?: number;
-  isPublic?: boolean;
 }
 
+// Shape required by PUT /api/v1/collections/:id (UpdateCollectionSchema).
+// `id`, `name` and `members` are required; members are replaced wholesale, so
+// always pass the collection's existing members back.
 export interface UpdateCollectionPayload {
-  name?: string;
+  id: number;
+  name: string;
   description?: string;
   color?: string;
-  icon?: string;
-  parentId?: number;
   isPublic?: boolean;
+  icon?: string | null;
+  iconWeight?: string | null;
+  parentId?: number | "root" | null;
+  members: { userId: number; canCreate: boolean; canUpdate: boolean; canDelete: boolean }[];
+  propagateToSubcollections?: boolean;
 }
 
 export interface UpdateTagPayload {

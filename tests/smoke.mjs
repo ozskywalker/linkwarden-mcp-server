@@ -90,8 +90,28 @@ try {
   } catch {
     tJson = null;
   }
-  check("list_tags returns JSON array", Array.isArray(tJson) && tJson.length > 0, `${Array.isArray(tJson) ? tJson.length : "?"} tags`);
-  check("tag shape (id+name)", Array.isArray(tJson) && tJson.every((t) => typeof t?.id === "number" && typeof t?.name === "string"), "");
+  check("list_tags returns JSON", !!tJson, tText.slice(0, 120).replace(/\n/g, " "));
+  const tagsEnv = Array.isArray(tJson)
+    ? { count: tJson.length, returned: tJson.length, truncated: false, tags: tJson }
+    : tJson;
+  check("list_tags envelope shape", !!tagsEnv && Array.isArray(tagsEnv.tags) && typeof tagsEnv.count === "number",
+    tagsEnv ? `count=${tagsEnv.count} returned=${tagsEnv.returned} truncated=${tagsEnv.truncated}` : "");
+  check("tag shape (id+name)", Array.isArray(tagsEnv?.tags) && tagsEnv.tags.every((t) => typeof t?.id === "number" && typeof t?.name === "string"), "");
+  // GET /tags is cursor-paginated at 50; the tool must walk every page.
+  check("list_tags paginates past the first page", (tagsEnv?.count ?? 0) > 50, `count=${tagsEnv?.count} (page size is 50)`);
+  // A mixed-case tag that lives beyond the first page, found through the
+  // server-side search filter — proves old tags are reachable and canonicalised
+  const oldTagsRes = await client.callTool({
+    name: "linkwarden_list_tags",
+    arguments: { search: "incident", response_format: "json" },
+  });
+  let oldTag = null;
+  try {
+    const raw = oldTagsRes.content?.map((c) => c.text ?? "").join("\n") ?? "";
+    const env = JSON.parse(raw);
+    oldTag = (env.tags ?? []).find((t) => t.name === "Incident Response") ?? null;
+  } catch { /* noop */ }
+  check("list_tags search finds an older tag", !!oldTag, oldTag ? `id=${oldTag.id} "${oldTag.name}"` : "not found");
 
   // list_links returns a paginated envelope: {count, cursor, next_cursor, has_more, links[]}
   const links = await client.callTool({ name: "linkwarden_list_links", arguments: { response_format: "json" } });
@@ -104,6 +124,7 @@ try {
   }
   check("list_links returns JSON", !!lJson, lText.slice(0, 120).replace(/\n/g, " "));
   check("list_links envelope shape", !!lJson && Array.isArray(lJson.links) && typeof lJson.count === "number" && typeof lJson.has_more === "boolean", lJson ? `count=${lJson.count} has_more=${lJson.has_more}` : "");
+  check("list_links returns the full page (no truncation)", !!lJson && lJson.truncated !== true && lJson.returned >= lJson.links.length, lJson ? `returned=${lJson.returned} count=${lJson.count} truncated=${lJson.truncated}` : "");
   const lArr = lJson?.links ?? [];
   check("links carry numeric id", lArr.length > 0 && lArr.every((l) => typeof l?.id === "number"), `${lArr.length} links`);
   const urlLinks = lArr.filter((l) => l?.type === "url");
@@ -126,6 +147,115 @@ try {
     check("get_link on a real id", !one.isError, `id=${firstId}`);
   } else {
     console.log("SKIP  get_link — no links in account");
+  }
+
+  // ---- write path (create/update/delete, isolated fixtures) ----
+  const runTag = `smoke-${Date.now().toString(36)}`;
+  const txt = (r) => (r.content?.map((c) => c.text ?? "").join("\n") ?? "");
+  const parseColId = (r) => {
+    const m = txt(r).match(/\(ID: (\d+)\)/);
+    return m ? Number(m[1]) : null;
+  };
+  const getJson = async (id) => {
+    const r = await client.callTool({ name: "linkwarden_get_link", arguments: { id, response_format: "json" } });
+    try { return JSON.parse(txt(r)); } catch { return null; }
+  };
+
+  // create_collection (incl. is_public follow-up)
+  const mkCol = await client.callTool({
+    name: "linkwarden_create_collection",
+    arguments: { name: `smoke-${runTag}`, description: "smoke test collection", is_public: false },
+  });
+  const colId = mkCol.isError ? null : parseColId(mkCol);
+  check("create_collection returns an id", typeof colId === "number", txt(mkCol).slice(0, 120).replace(/\n/g, " "));
+
+  if (colId) {
+    // create_link into that collection, with a lower-cased tag that already
+    // exists in a different case (canonicalisation check)
+    const mkLink = await client.callTool({
+      name: "linkwarden_create_link",
+      arguments: {
+        url: `https://example.com/${runTag}`,
+        name: `smoke link ${runTag}`,
+        description: "created by smoke test",
+        collection_id: colId,
+        tags: [runTag, "agentic", ...(oldTag ? [oldTag.name.toLowerCase()] : [])],
+      },
+    });
+    const linkId = mkLink.isError ? null : Number(txt(mkLink).match(/ID: (\d+)/)?.[1]);
+    // Canonical names after resolution: Agentic + oldTag's exact spelling + runTag
+    const expectedTags = [...new Set([runTag, "Agentic", ...(oldTag ? [oldTag.name] : [])])];
+    check("create_link honours collection_id", typeof linkId === "number", txt(mkLink).slice(0, 140).replace(/\n/g, " "));
+
+    if (typeof linkId === "number") {
+      const created = await getJson(linkId);
+      check("created link lands in the requested collection", created?.collectionId === colId, `collectionId=${created?.collectionId} expected=${colId}`);
+      const tagNames = (created?.tags ?? []).map((t) => t.name);
+      check("create_link applied tags", tagNames.includes(runTag), tagNames.join(",") || "none");
+      check("tag casing canonicalised to existing tag", tagNames.includes("Agentic") && !tagNames.includes("agentic"), tagNames.join(","));
+      if (oldTag) {
+        check("older mixed-case tag canonicalised, no duplicate created",
+          tagNames.includes(oldTag.name) && !tagNames.includes(oldTag.name.toLowerCase()),
+          `tag="${oldTag.name}" (id ${oldTag.id}) -> ${tagNames.join(",")}`);
+      }
+
+      // update_link: name only — everything else must be preserved
+      const upd = await client.callTool({
+        name: "linkwarden_update_link",
+        arguments: { id: linkId, name: `renamed ${runTag}` },
+      });
+      check("update_link name-only succeeds", !upd.isError, txt(upd).slice(0, 140).replace(/\n/g, " "));
+      const afterRename = await getJson(linkId);
+      check("update_link preserved url/description/tags/collection",
+        afterRename?.name === `renamed ${runTag}` &&
+        afterRename?.url === `https://example.com/${runTag}` &&
+        afterRename?.description === "created by smoke test" &&
+        afterRename?.collectionId === colId &&
+        (afterRename?.tags ?? []).length === expectedTags.length,
+        JSON.stringify({ name: afterRename?.name, url: afterRename?.url, description: afterRename?.description, collectionId: afterRename?.collectionId, tags: (afterRename?.tags ?? []).map((t) => t.name) }));
+
+      // update_link: move to another collection + replace tags wholesale
+      const otherCol = cArr.find((c) => c.id !== colId);
+      if (otherCol) {
+        const mv = await client.callTool({
+          name: "linkwarden_update_link",
+          arguments: { id: linkId, collection_id: otherCol.id, tags: [{ name: runTag }] },
+        });
+        const moved = await getJson(linkId);
+        check("update_link moves collection", !mv.isError && moved?.collectionId === otherCol.id, `collectionId=${moved?.collectionId} expected=${otherCol.id}`);
+        check("update_link replaces tags wholesale", (moved?.tags ?? []).length === 1 && moved?.tags?.[0]?.name === runTag, (moved?.tags ?? []).map((t) => t.name).join(",") || "none");
+        check("update_link move preserved name/description", moved?.name === `renamed ${runTag}` && moved?.description === "created by smoke test", "");
+      }
+
+      // pinned round-trip
+      const pin = await client.callTool({ name: "linkwarden_update_link", arguments: { id: linkId, pinned: true } });
+      const pinned = await getJson(linkId);
+      check("update_link pins", !pin.isError && (pinned?.pinnedBy ?? []).length > 0, `pinnedBy=${JSON.stringify(pinned?.pinnedBy)}`);
+      const unpin = await client.callTool({ name: "linkwarden_update_link", arguments: { id: linkId, pinned: false } });
+      const unpinned = await getJson(linkId);
+      check("update_link unpins", !unpin.isError && (unpinned?.pinnedBy ?? []).length === 0, `pinnedBy=${JSON.stringify(unpinned?.pinnedBy)}`);
+
+      // rename an existing collection without losing anything
+      const colUpd = await client.callTool({
+        name: "linkwarden_update_collection",
+        arguments: { id: colId, name: `smoke-${runTag}-renamed`, is_public: true },
+      });
+      check("update_collection succeeds", !colUpd.isError, txt(colUpd).slice(0, 140).replace(/\n/g, " "));
+      const colsAfter = await client.callTool({ name: "linkwarden_list_collections", arguments: { response_format: "json" } });
+      let colsJson = null;
+      try { colsJson = JSON.parse(txt(colsAfter)); } catch { /* noop */ }
+      const renamed = (colsJson ?? []).find((c) => c.id === colId);
+      check("update_collection applied name+visibility", renamed?.name === `smoke-${runTag}-renamed` && renamed?.isPublic === true, JSON.stringify({ name: renamed?.name, isPublic: renamed?.isPublic }));
+
+      // cleanup
+      const delLink = await client.callTool({ name: "linkwarden_delete_link", arguments: { id: linkId } });
+      check("delete_link succeeds", !delLink.isError, txt(delLink).slice(0, 80));
+    }
+  }
+
+  if (colId) {
+    const delCol = await client.callTool({ name: "linkwarden_delete_collection", arguments: { id: colId } });
+    check("delete_collection succeeds", !delCol.isError, txt(delCol).slice(0, 80));
   }
 } catch (err) {
   check("live tool calls", false, err?.message ?? String(err));

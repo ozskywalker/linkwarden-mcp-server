@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { CHARACTER_LIMIT } from "../constants.js";
 import {
   deleteTag,
   handleApiError,
@@ -19,11 +20,12 @@ export function registerTagTools(server: McpServer): void {
     "linkwarden_list_tags",
     {
       title: "List Linkwarden Tags",
-      description: `Retrieve all tags in the user's Linkwarden account.
+      description: `Retrieve all tags in the user's Linkwarden account (paginated internally — every page is fetched, so no tag is hidden).
 
 Use this tool to discover available tags and their numeric IDs before filtering links with linkwarden_list_links (which requires tag_id, not tag name).
 
 Args:
+  - search (string, optional): Filter tags whose name contains this string (case-insensitive)
   - response_format ('markdown'|'json'): Output format (default: 'markdown')
 
 Returns (JSON format):
@@ -35,6 +37,7 @@ Returns (JSON format):
     "updatedAt": string
   }]`,
       inputSchema: z.object({
+        search: z.string().optional().describe("Filter tags whose name contains this string"),
         response_format: z.enum(ResponseFormat).default(ResponseFormat.MARKDOWN),
       }),
       annotations: {
@@ -46,16 +49,57 @@ Returns (JSON format):
     },
     async (params) => {
       try {
-        const tags = await listTags();
-        if (params.response_format === ResponseFormat.JSON) {
-          return { content: [{ type: "text", text: JSON.stringify(tags, null, 2) }] };
+        const tags = await listTags({ search: params.search });
+        const isJson = params.response_format === ResponseFormat.JSON;
+
+        const build = (subset: LinkwardenTag[], truncated: boolean): string => {
+          if (isJson) {
+            return JSON.stringify(
+              {
+                count: tags.length,
+                returned: subset.length,
+                truncated,
+                ...(truncated
+                  ? { hint: 'Response exceeded the size limit. Pass the "search" arg to narrow the list.' }
+                  : {}),
+                tags: subset,
+              },
+              null,
+              2
+            );
+          }
+          if (subset.length === 0) {
+            return truncated
+              ? `# Tags (0 of ${tags.length} shown)\n\n> Response too large for this output. Pass the "search" arg to narrow the list.`
+              : "No tags found.";
+          }
+          const sorted = [...subset].sort((a, b) => a.name.localeCompare(b.name));
+          const lines = [
+            `# Tags (${truncated ? `${subset.length} of ${tags.length}` : tags.length})`,
+            "",
+            ...sorted.map(formatTagMarkdown),
+          ];
+          if (truncated) {
+            lines.push("", `> Showing the first ${subset.length} of ${tags.length} tags. Pass the "search" arg to narrow the list.`);
+          }
+          return lines.join("\n");
+        };
+
+        let result = build(tags, false);
+
+        // Large accounts can hold thousands of tags — keep the payload bounded
+        // without emitting malformed JSON.
+        if (result.length > CHARACTER_LIMIT) {
+          let n = tags.length;
+          while (n > 1) {
+            n = Math.max(1, Math.floor(n / 2));
+            result = build(tags.slice(0, n), true);
+            if (result.length <= CHARACTER_LIMIT) break;
+          }
+          if (result.length > CHARACTER_LIMIT) result = build([], true);
         }
-        if (tags.length === 0) {
-          return { content: [{ type: "text", text: "No tags found." }] };
-        }
-        const sorted = [...tags].sort((a, b) => a.name.localeCompare(b.name));
-        const lines = [`# Tags (${tags.length})`, "", ...sorted.map(formatTagMarkdown)];
-        return { content: [{ type: "text", text: lines.join("\n") }] };
+
+        return { content: [{ type: "text", text: result }] };
       } catch (error) {
         return { content: [{ type: "text", text: handleApiError(error) }] };
       }

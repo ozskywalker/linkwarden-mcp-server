@@ -4,12 +4,15 @@ import { CHARACTER_LIMIT, DEFAULT_PAGE_SIZE } from "../constants.js";
 import {
   createLink,
   deleteLink,
+  getCollection,
   getLink,
+  getMe,
   handleApiError,
   listLinks,
+  resolveTagNames,
   updateLink,
 } from "../services/client.js";
-import type { LinkwardenLink } from "../types.js";
+import type { CreateLinkPayload, LinkwardenLink, UpdateLinkPayload } from "../types.js";
 import { ResponseFormat, SortOrder } from "../types.js";
 
 // --- Formatters ---
@@ -34,23 +37,34 @@ function formatLinkMarkdown(link: LinkwardenLink): string {
 function formatLinksResponse(
   links: LinkwardenLink[],
   format: ResponseFormat,
-  cursor?: number
+  cursor?: number,
+  totalCount?: number,
+  truncated = false
 ): string {
   const nextCursor = links.length > 0 ? links[links.length - 1].id : undefined;
   const hasMore = links.length === DEFAULT_PAGE_SIZE;
 
   if (format === ResponseFormat.JSON) {
     const output = {
-      count: links.length,
+      count: totalCount ?? links.length,
+      returned: links.length,
+      truncated,
       cursor: cursor ?? null,
-      next_cursor: hasMore ? nextCursor : null,
-      has_more: hasMore,
+      next_cursor: truncated ? null : hasMore ? nextCursor : null,
+      has_more: truncated ? false : hasMore,
+      ...(truncated
+        ? { hint: "Response exceeded the size limit. Narrow the filters or paginate with cursor." }
+        : {}),
       links: links.map((l) => ({
         id: l.id,
         name: l.name,
         url: l.url,
         type: l.type,
-        description: l.description,
+        // List view is for scanning; keep full text available via get_link.
+        description:
+          typeof l.description === "string" && l.description.length > 200
+            ? `${l.description.slice(0, 200)}…`
+            : l.description,
         collectionId: l.collectionId,
         collection: l.collection ? { id: l.collection.id, name: l.collection.name } : undefined,
         tags: l.tags?.map((t) => ({ id: t.id, name: t.name })) ?? [],
@@ -62,8 +76,10 @@ function formatLinksResponse(
     return JSON.stringify(output, null, 2);
   }
 
-  const lines: string[] = [`# Links (${links.length} results)`, ""];
-  if (hasMore) {
+  const lines: string[] = [`# Links (${truncated ? `${links.length} of ${totalCount ?? links.length}` : links.length} results)`, ""];
+  if (truncated) {
+    lines.push("> Response truncated to stay within the size limit. Narrow the filters or paginate with cursor.", "");
+  } else if (hasMore) {
     lines.push(`> Use \`cursor: ${nextCursor}\` to fetch the next page.`, "");
   }
   for (const link of links) {
@@ -71,6 +87,69 @@ function formatLinksResponse(
     lines.push("");
   }
   return lines.join("\n");
+}
+
+// --- Write helpers ---
+
+// Linkwarden's PUT /api/v1/links/:id is a FULL-REPLACE endpoint: its schema
+// requires `id`, `collection{id,ownerId}` and `tags[]`. The controller rewrites
+// name/description straight from the body (so omitted fields are blanked) and
+// returns "Invalid URL" when the submitted url differs from the stored one and
+// isn't a valid replacement. A partial patch therefore either fails validation
+// or silently destroys data. This helper reads the current link, merges the
+// requested changes, and sends one complete, valid payload.
+async function patchLink(
+  id: number,
+  patch: {
+    name?: string;
+    url?: string;
+    description?: string;
+    collectionId?: number;
+    tags?: string[];
+    pinned?: boolean;
+  }
+): Promise<LinkwardenLink> {
+  const current = await getLink(id);
+
+  const targetCollectionId = patch.collectionId ?? current.collectionId;
+  let ownerId = current.collection?.ownerId;
+  if (ownerId === undefined || targetCollectionId !== current.collectionId) {
+    // collection.ownerId is what the controller uses for its ownership checks
+    ownerId = (await getCollection(targetCollectionId)).ownerId;
+  }
+
+  const tags = patch.tags
+    ? await resolveTagNames(patch.tags)
+    : (current.tags ?? []).map((t) => ({ id: t.id, name: t.name }));
+
+  const payload: UpdateLinkPayload = {
+    id,
+    name: patch.name ?? current.name ?? "",
+    url: patch.url ?? current.url ?? null,
+    description: patch.description ?? current.description ?? "",
+    collection: { id: targetCollectionId, ownerId },
+    tags,
+  };
+
+  let link = await updateLink(id, payload);
+
+  if (link.collectionId !== targetCollectionId) {
+    throw new Error(
+      `Linkwarden accepted the update but left link ${id} in collection ${link.collectionId} instead of ${targetCollectionId} — that collection may not be writable by this token's user.`
+    );
+  }
+
+  // Pinning is handled in its own early-return branch by the controller, so it
+  // needs a second call after the field update has landed.
+  if (patch.pinned !== undefined) {
+    const me = await getMe();
+    link = await updateLink(id, {
+      ...payload,
+      pinnedBy: patch.pinned ? [{ id: me.id }] : [{}],
+    });
+  }
+
+  return link;
 }
 
 // --- Tool Registration ---
@@ -99,9 +178,13 @@ Args:
   - search_by_tags (boolean, optional): Include tag names in search
   - response_format ('markdown'|'json'): Output format (default: 'markdown')
 
+Descriptions are shortened to 200 characters in list output; use linkwarden_get_link for full text.
+
 Returns (JSON format):
   {
     "count": number,
+    "returned": number,
+    "truncated": boolean,
     "cursor": number | null,
     "next_cursor": number | null,
     "has_more": boolean,
@@ -164,9 +247,36 @@ Examples:
 
         let result = formatLinksResponse(links, params.response_format, params.cursor);
         if (result.length > CHARACTER_LIMIT) {
-          const truncated = links.slice(0, Math.max(1, Math.floor(links.length / 2)));
-          result = formatLinksResponse(truncated, params.response_format, params.cursor);
-          result += "\n\n> Response truncated. Use pagination (cursor) or narrower filters.";
+          // Shrink the payload until it fits, but always keep valid JSON:
+          // truncating raw JSON text mid-object breaks machine consumers.
+          let n = links.length;
+          while (n > 1) {
+            n = Math.max(1, Math.floor(n / 2));
+            result = formatLinksResponse(
+              links.slice(0, n),
+              params.response_format,
+              params.cursor,
+              links.length,
+              true
+            );
+            if (result.length <= CHARACTER_LIMIT) break;
+          }
+          if (result.length > CHARACTER_LIMIT) {
+            result =
+              params.response_format === ResponseFormat.JSON
+                ? JSON.stringify(
+                    {
+                      count: links.length,
+                      returned: 0,
+                      truncated: true,
+                      hint: "Response too large for this output. Narrow the filters or paginate with cursor.",
+                      links: [],
+                    },
+                    null,
+                    2
+                  )
+                : `# Links (0 of ${links.length} shown)\n\n> Response too large for this output. Narrow the filters or paginate with cursor.`;
+          }
         }
 
         return { content: [{ type: "text", text: result }] };
@@ -243,13 +353,30 @@ Returns the created link object with its assigned ID.`,
     },
     async (params) => {
       try {
-        const link = await createLink({
+        const payload: CreateLinkPayload = {
           url: params.url,
           name: params.name,
           description: params.description,
-          collectionId: params.collection_id,
-          tags: params.tags?.map((name) => ({ name })),
-        });
+        };
+        if (params.tags && params.tags.length > 0) {
+          payload.tags = await resolveTagNames(params.tags);
+        }
+        // PostLinkSchema takes collection as an OBJECT ({id}), not collectionId.
+        if (params.collection_id !== undefined) {
+          payload.collection = { id: params.collection_id };
+        }
+
+        let link = await createLink(payload);
+
+        // Defensive: if a Linkwarden build ever ignores collection on POST,
+        // move the freshly created link instead of reporting a lie.
+        if (
+          params.collection_id !== undefined &&
+          link.collectionId !== params.collection_id
+        ) {
+          link = await patchLink(link.id, { collectionId: params.collection_id });
+        }
+
         return {
           content: [{
             type: "text",
@@ -269,7 +396,7 @@ Returns the created link object with its assigned ID.`,
       title: "Update Linkwarden Link",
       description: `Update an existing Linkwarden bookmark. Use this for recategorizing links, renaming them, updating descriptions, changing collections, or modifying tags.
 
-IMPORTANT: Tags are replaced wholesale — pass the complete desired tag list. To add a tag, first get the link with linkwarden_get_link, then pass all existing tags plus the new one. To remove a tag, omit it.
+IMPORTANT: Tags are replaced wholesale — pass the complete desired tag list. To add a tag, first get the link with linkwarden_get_link, then pass all existing tags plus the new one. To remove a tag, omit it (or pass an empty array). Unspecified fields (name, url, description, collection, tags) are preserved as-is; tag names are matched case-insensitively against existing tags.
 
 Args:
   - id (number, required): The link's numeric ID
@@ -302,14 +429,32 @@ Returns the updated link.`,
     },
     async (params) => {
       try {
-        const payload: Parameters<typeof updateLink>[1] = {};
-        if (params.name !== undefined) payload.name = params.name;
-        if (params.url !== undefined) payload.url = params.url;
-        if (params.description !== undefined) payload.description = params.description;
-        if (params.collection_id !== undefined) payload.collectionId = params.collection_id;
-        if (params.tags !== undefined) payload.tags = params.tags;
+        const anythingToDo =
+          params.name !== undefined ||
+          params.url !== undefined ||
+          params.description !== undefined ||
+          params.collection_id !== undefined ||
+          params.tags !== undefined ||
+          params.pinned !== undefined;
 
-        const link = await updateLink(params.id, payload);
+        if (!anythingToDo) {
+          return {
+            content: [{
+              type: "text",
+              text: "No changes requested — pass at least one of name, url, description, collection_id, tags, or pinned.",
+            }],
+          };
+        }
+
+        const link = await patchLink(params.id, {
+          name: params.name,
+          url: params.url,
+          description: params.description,
+          collectionId: params.collection_id,
+          tags: params.tags?.map((t) => t.name),
+          pinned: params.pinned,
+        });
+
         return {
           content: [{
             type: "text",
